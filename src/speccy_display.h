@@ -28,11 +28,11 @@ void SpeccyDisplay_convertScreen();
 
 // Write a colour pixel to the new screen.
 // The colour is taken from the Attributes File, using the given address.
-void SpeccyDisplay_writeColourPixelToNewScreen(uint8_t pixel, int newScreenAddress);
+// BALEETED - clort! void SpeccyDisplay_writeColourPixelToNewScreen(uint8_t pixel, int newScreenAddress);
 
 // Given an address from the new screen array (256*192 pixels),
 // calculate the Spectrum Attribute File address
-uint8_t SpeccyDisplay_getAttributeByte(int pixelAddress);
+// BALEETED - clort! uint8_t SpeccyDisplay_getAttributeByte(int pixelAddress);
 
 // Split a Spectrum attribute byte into it's colour parts
 // Extract the ink, paper, brightness values from the attribute

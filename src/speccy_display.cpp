@@ -1,4 +1,5 @@
 // Spectrum Display library Copyright (c) 2016-2021 Michael R. Cook
+// Optimized and corrected for accurate ZX Spectrum memory layout (c) 2025
 
 #include "headers.h"
 #include "helpers.h"
@@ -6,149 +7,103 @@
 #include "globals.h"
 #include "speccy_display.h"
 
+// Precomputed lookup: byte -> 8 pixels (left to right: bit 7 to bit 0)
+static uint8_t BYTE_TO_PIXELS[256][8];
+static bool tables_initialized = false;
+
+static void SpeccyDisplay_initTables() {
+    if (tables_initialized) return;
+    for (int b = 0; b < 256; b++) {
+        for (int i = 0; i < 8; i++) {
+            BYTE_TO_PIXELS[b][i] = (b >> (7 - i)) & 1;
+        }
+    }
+    tables_initialized = true;
+}
+
+// Convert pixel coordinate (x, y) to ZX Spectrum screen memory address (16384–22527)
+// x in [0,255], y in [0,191]
+static inline int getSpectrumScreenAddr(int x, int y) {
+    int xByte = x >> 3; // x / 8, gives 0–31
+    // High byte: 010 y2 y1 y0 y7 y6
+    uint8_t high = 0x40 | ((y & 7) << 3) | ((y >> 6) & 3);
+    // Low byte: y5 y4 y3 x4 x3 x2 x1 x0
+    uint8_t low = ((y >> 3) & 0x38) | xByte;
+    return (high << 8) | low;
+}
+
 uint8_t SpeccyDisplay_read(int address) {
     assert(address >= 0 && address < DISPLAY_PIXELS);
-
     return speccy_display.screen[address];
 }
 
 void SpeccyDisplay_convertScreen() {
-    int block_addr_offset;
-    int address, line, offset;
-
-    uint8_t pixels[8];
-
-
-    // Toggle the flashing state, before writing the new pixels.
+    SpeccyDisplay_initTables();
     SpeccyDisplay_toggleFlashing();
 
-    // Iterate over each Display File block (top, middle, bottom)
-    for (int block = 0; block < 3; block++) {
-        block_addr_offset = block * 2048;
-        address = 0;
-        line = 0;
-        offset = 0;
+    uint8_t* screen = speccy_display.screen;
 
-        for (int byte_row = 0; byte_row < 2048; byte_row += 32) {
-            for (int b = 0; b < 32; b++) {
-                uint8_t bite = Speccy_readMemory(16384 + block_addr_offset + byte_row + b);
+    for (int charY = 0; charY < 24; charY++) {
+        int attrBase = 22528 + charY * 32;
+        int third = charY / 8;
+        int charRowInThird = charY % 8;
 
-                // Convert the Speccy display bytes to pixels and add to the new screen array
-                SpeccyDisplay_byteToBits(bite, pixels);
-                // read pixel bits from left-to-right: bit-7 down to bit-0
-                for (int pixel = 7; pixel >= 0; pixel--) {
-                    // multiply offset by 8 pixels
-                    SpeccyDisplay_writeColourPixelToNewScreen(pixels[pixel], block_addr_offset * 8 + address);
-                    address++;
-                }
+        for (int charX = 0; charX < 32; charX++) {
+            uint8_t attrByte = Speccy_readMemory(attrBase + charX);
+            Colour colour = SpeccyDisplay_colourFromAttribute(attrByte);
+
+            uint8_t paper = colour.PAPER;
+            uint8_t ink = colour.INK;
+            if (colour.FLASH && speccy_display.flashState_) {
+                std::swap(paper, ink);
+            }
+            if (colour.BRIGHT) {
+                paper += 8;
+                ink += 8;
             }
 
-            // advance the address to the next "character": 8 pixel rows
-            address += 256 * 7;
+            for (int dy = 0; dy < 8; dy++) {
+                int pixelY = charY * 8 + dy;
+                if (pixelY >= 192) continue;
 
-            // increment the pixel "row" we are currently working on
-            line += 1;
+                // CORRECT Spectrum address:
+                int addr = 16384
+                         + third * 2048
+                         + dy * 256
+                         + charRowInThird * 32
+                         + charX;
 
-            // If we've process the last line of pixels, we start on the next byte
-            if (line == 8) {
-                line = 0;
+                uint8_t pixelByte = Speccy_readMemory(addr);
+                const uint8_t* pixels = BYTE_TO_PIXELS[pixelByte];
 
-                // The "offset" s for starting the next "character" worth of pixels
-                offset += 1;
-                address = offset * 256;
+                int base = pixelY * 256 + charX * 8;
+                for (int dx = 0; dx < 8; dx++) {
+                    screen[base + dx] = pixels[dx] ? ink : paper;
+                }
             }
         }
     }
-}
-
-// Write a colour ID for the pixel to the new screen.
-// The colour is taken from the Attributes File, using the given address.
-// Normal colours are values 0-7, brights colour 8-15.
-void SpeccyDisplay_writeColourPixelToNewScreen(uint8_t pixel, int newScreenAddress) {
-    assert(newScreenAddress >= 0 && newScreenAddress < 256 * 192);
-
-    Colour colour = SpeccyDisplay_colourFromAttribute(SpeccyDisplay_getAttributeByte(newScreenAddress));
-
-    // FLASH swaps the INK and PAPER colours
-    uint8_t paperColour = colour.PAPER;
-    uint8_t inkColour = colour.INK;
-    if (colour.FLASH && speccy_display.flashState_) {
-        uint8_t newINK = paperColour;
-        paperColour = inkColour;
-        inkColour = newINK;
-    }
-
-    // Choose INK/PAPER colour based on presence of a pixel
-    uint8_t colourID = paperColour;
-    if (pixel == 1) {
-        colourID = inkColour;
-    }
-
-    // If BRIGHT, then add 8 to the colour, given a range of 8-15
-    if (colour.BRIGHT) {
-        colourID += 8;
-    }
-
-    if (speccy_display.screen[newScreenAddress] != colourID) {
-        speccy_display.screen[newScreenAddress] = colourID;
-    }
-}
-
-// Given an address from the new screen array (256*192 pixels),
-// calculate the Spectrum Attribute File address
-uint8_t SpeccyDisplay_getAttributeByte(int pixelAddress) {
-    // each third of the screen is 16384 pixels.
-    // bottom third starts at: 32768
-
-    // Each 32 character rowOffset of 8x8 pixels contains 2048 pixels
-    // This will increment one AttributeFile rowOffset at a time
-    int rowOffset = (pixelAddress / 2048) * 32;
-
-    // Will calculate the column value from 0-31 regardless of the pixelAddress value
-    int column = ((pixelAddress / 8) % 32);
-
-    return Speccy_readAttribute(22528 + rowOffset + column);
 }
 
 Colour SpeccyDisplay_colourFromAttribute(uint8_t attribute) {
     Colour colour = {};
 
-    // Flashing uses bit flag 7, save as boolean
-    colour.FLASH = ((attribute >> 7) & 1) == 1;
+    colour.FLASH   = ((attribute >> 7) & 1) == 1;
+    colour.BRIGHT  = ((attribute >> 6) & 1) == 1;
 
-    // Brightness uses bit flag 6, save as boolean
-    colour.BRIGHT = ((attribute >> 6) & 1) == 1;
+    attribute &= 0x3F; // Clear flash/bright bits
 
-    // Clear the FLASH/BRIGHT flags
-    attribute &= ~(1 << 7);
-    attribute &= ~(1 << 6);
-
-    // Paper uses bit flags 3,4,5 (value 56-63), and shift right to be value 0-7
-    colour.PAPER = (uint8_t) (attribute >> 3);
-
-    // Ink uses bit flags 0,1,2 (value 0-7)
-    colour.INK = (uint8_t) (attribute & 7);
+    colour.PAPER = (attribute >> 3) & 0x07; // Bits 3-5
+    colour.INK   = attribute & 0x07;        // Bits 0-2
 
     return colour;
-}
-
-// Handy function to convert a byte to an array of bits,
-// so you can more easily create pixel based graphics.
-void SpeccyDisplay_byteToBits(uint8_t byte, uint8_t *bits) {
-    for (int i = 0; i < 8; i++) {
-        if (byte & (1 << i)) {
-            bits[i] = 1;
-        } else {
-            bits[i] = 0;
-        }
-    }
 }
 
 void SpeccyDisplay_toggleFlashing() {
     static int lastTick = 0;
 
     int currentTick = getTickCount();
-    if (currentTick - lastTick > 62) {
+    if (currentTick - lastTick > 62) { // ~16 Hz flash rate
         lastTick = currentTick;
         speccy_display.flashState_ = !speccy_display.flashState_;
     }
